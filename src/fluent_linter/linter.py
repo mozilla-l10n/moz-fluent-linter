@@ -24,6 +24,102 @@ except Exception:
     version = "--"
 
 
+# Options supported by the NUMBER() and DATETIME() built-in functions (see
+# FluentNumberOptions::merge and FluentDateTimeOptions::merge in Gecko). Unknown
+# options and invalid values are silently ignored at runtime. Options marked
+# int take a whole number, str any quoted string, and the others one of the
+# listed values.
+DATETIME_STYLE = ("full", "long", "medium", "short")
+DATETIME_TEXT = ("long", "short", "narrow")
+DATETIME_NUMERIC = ("numeric", "2-digit")
+FUNCTION_OPTIONS = {
+    "NUMBER": {
+        "type": ("cardinal", "ordinal"),
+        "style": ("decimal", "currency", "percent"),
+        "currency": str,
+        "currencyDisplay": ("symbol", "code", "name"),
+        "useGrouping": ("true", "false"),
+        "minimumIntegerDigits": int,
+        "minimumFractionDigits": int,
+        "maximumFractionDigits": int,
+        "minimumSignificantDigits": int,
+        "maximumSignificantDigits": int,
+    },
+    "DATETIME": {
+        "dateStyle": DATETIME_STYLE,
+        "timeStyle": DATETIME_STYLE,
+        "hourCycle": ("h11", "h12", "h23", "h24"),
+        "weekday": DATETIME_TEXT,
+        "era": DATETIME_TEXT,
+        "year": DATETIME_NUMERIC,
+        "month": DATETIME_NUMERIC + DATETIME_TEXT,
+        "day": DATETIME_NUMERIC,
+        "hour": DATETIME_NUMERIC,
+        "minute": DATETIME_NUMERIC,
+        "second": DATETIME_NUMERIC,
+        "timeZoneName": ("long", "short"),
+    },
+}
+
+# Attributes designed for localized content (VA01).
+KNOWN_ATTRIBUTES = [
+    "label",
+    "value",
+    "accesskey",
+    "alt",
+    "title",
+    "tooltiptext",
+    "placeholder",
+    "aria-label",
+    "aria-description",
+    "aria-valuetext",
+    "style",
+    # For XUL key/command setup.
+    "key",
+    "keycode",
+    # For download filenames:
+    "download",
+    # Used in the Firefox prefs
+    "searchkeywords",
+    # Used by search-textbox.js
+    "searchbuttonlabel",
+    # Used in toolbar customization.
+    "toolbarname",
+    # Used in moz-message-bar.
+    "message",
+    # Used in dialogs (should be moved to using fluent IDs though)
+    "buttonlabelaccept",
+    "buttonaccesskeyaccept",
+    "buttonlabelcancel",
+    "buttonaccesskeycancel",
+    "buttonlabelextra2",
+    "buttonaccesskeyextra2",
+    # Used in app menu notifications (should be moved to use fluent IDs)
+    "buttonlabel",
+    "buttonaccesskey",
+    "secondarybuttonlabel",
+    "secondarybuttonaccesskey",
+    # Commonly used in Lit-based web components
+    "heading",
+    "description",
+]
+
+
+class TextElementHTMLParser(HTMLParser):
+    """HTML Parser for patterns.
+
+    Patterns may contain embedded HTML tags, which can include quotes in
+    attributes. We only want to check the actual text.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.extracted_text = []
+
+    def handle_data(self, data):
+        self.extracted_text.append(data)
+
+
 class MLStripper(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -51,7 +147,9 @@ class Linter(visitor.Visitor):
     https://www.projectfluent.org/python-fluent/fluent.syntax/stable/usage.html
     """
 
-    def __init__(self, path, root_folder, config, contents, offsets_and_lines):
+    def __init__(
+        self, path, root_folder, config, contents, offsets_and_lines, brand_names=()
+    ):
         super().__init__()
         self.path = path
         self.root_folder = root_folder
@@ -68,17 +166,26 @@ class Linter(visitor.Visitor):
         self.ellipsis_re = re.compile(r"\.\.\.")
 
         if "CO01" in config and config["CO01"]["enabled"]:
-            brand_names = config["CO01"].get("brands", [])
+            config_brands = config["CO01"].get("brands", [])
+            term_brands = sorted(set(brand_names) - set(config_brands))
         else:
-            brand_names = []
+            config_brands = []
+            term_brands = []
         # Precompile brand patterns once: plain brands match on word boundaries,
         # brands containing regex metacharacters are treated as regular expressions.
         self.brand_patterns = []
-        for brand in brand_names:
+        for brand in config_brands:
             if brand == re.escape(brand):
                 self.brand_patterns.append((brand, re.compile(r"\b" + brand + r"\b")))
             else:
                 self.brand_patterns.append((brand, re.compile(brand)))
+        # Brand names extracted from terms (see brand_files) are always plain
+        # text, so they're matched literally, not preceded or followed by a
+        # word character.
+        for brand in term_brands:
+            self.brand_patterns.append(
+                (brand, re.compile(r"(?<!\w)" + re.escape(brand) + r"(?!\w)"))
+            )
 
         if "CO02" in config and config["CO02"]["enabled"]:
             # Transform lowercase
@@ -90,21 +197,19 @@ class Linter(visitor.Visitor):
             (word, re.compile(r"\b" + word + r"\b")) for word in banned_words
         ]
 
-        # Syntax to ignore when checking double quotes
-        self.ftl_syntax_re = [
-            # Parameterized terms
-            re.compile(
-                r'(?<!\{)\{\s*(?:-[A-Za-z0-9._-]+)(?:[\[(]?[A-Za-z0-9_\-, :"]+[\])])*\s*\}'
-            ),
-            # DATETIME() and NUMBER() function
-            re.compile(r"{\s*(?:DATETIME|NUMBER)(.*)\s*}"),
-            # Special characters and empty string
-            re.compile(r'{\s*"(?:[\s{}]{0,1})"\s*}'),
-        ]
         self.ids = []
         # ID of the message currently being visited (None when in a term or
         # before any message/term has been seen).
         self.last_message_id = None
+        # ID of the term currently being visited (None when in a message).
+        self.last_term_id = None
+
+        # Attributes designed for localized content (VA01)
+        self.known_attributes = {
+            a.lower()
+            for a in KNOWN_ATTRIBUTES + config.get("VA01", {}).get("attributes", [])
+        }
+
         self.state = {
             # The resource comment should be at the top of the page after the license.
             "node_can_be_resource_comment": True,
@@ -140,7 +245,15 @@ class Linter(visitor.Visitor):
 
         return False
 
-    def check_typography(self, node):
+    def entry_id(self):
+        """ID of the message or term (prefixed with -) being visited."""
+        if self.last_message_id is not None:
+            return self.last_message_id
+        if self.last_term_id is not None:
+            return f"-{self.last_term_id}"
+        return None
+
+    def check_brands(self, node):
         # Serialize message without comments
         parts = []
         parts.append(f"{node.id.name} =")
@@ -151,18 +264,16 @@ class Linter(visitor.Visitor):
                 parts.append(serializer.serialize_attribute(attribute))
         parts.append("\n")
 
-        # Analyze message for issues with quotes, after removing HTML markup
+        # Remove HTML markup
         html_stripper = MLStripper()
         html_stripper.feed("".join(parts))
         cleaned_str = html_stripper.get_data()
 
         message_id = node.id.name
 
-        # Check brand names here, so it's possible to also look for combination
-        # of text and terms.
-        if message_id is not None and not self.exclude_message(
-            "CO01", message_id, self.path
-        ):
+        # Check brand names on the serialized message, so it's possible to
+        # also look for combination of text and terms.
+        if not self.exclude_message("CO01", message_id, self.path):
             found_brands = []
             for brand, brand_re in self.brand_patterns:
                 if brand_re.search(cleaned_str):
@@ -176,69 +287,64 @@ class Linter(visitor.Visitor):
                     f" hard-coded brand names ({', '.join(found_brands)})",
                 )
 
-        if (
-            self.config.get("TE01", {}).get("enabled", True)
-            and self.apostrophe_re.search(cleaned_str)
-            and not self.exclude_message("TE01", message_id)
-        ):
-            self.add_error(
-                node,
-                message_id,
-                "TE01",
-                "Strings with apostrophes should use foo\u2019s instead of foo's.",
+    def visit_Pattern(self, node):
+        # Check typography on the whole pattern, so that quotes and apostrophes
+        # split across placeables or HTML tags are detected. Placeables are
+        # replaced with a word, so that apostrophe checks still apply (e.g.
+        # "{ -brand-short-name }'s" is checked as "foo's"), and Fluent syntax
+        # inside placeables (function arguments, string literals) is ignored.
+        # Patterns of select expression variants are checked on their own.
+        parser = TextElementHTMLParser()
+        parser.feed(
+            "".join(
+                el.value if isinstance(el, ast.TextElement) else "foo"
+                for el in node.elements
             )
-        if (
-            self.config.get("TE02", {}).get("enabled", True)
-            and self.incorrect_apostrophe_re.search(cleaned_str)
-            and not self.exclude_message("TE02", message_id)
-        ):
-            self.add_error(
-                node,
-                message_id,
-                "TE02",
-                "Strings with apostrophes should use foo\u2019s instead of foo\u2018s.",
-            )
-        if (
-            self.config.get("TE03", {}).get("enabled", True)
-            and self.single_quote_re.search(cleaned_str)
-            and not self.exclude_message("TE03", message_id)
-        ):
-            self.add_error(
-                node,
-                message_id,
-                "TE03",
-                "Single-quoted strings should use Unicode \u2018foo\u2019 instead of 'foo'.",
-            )
-        if (
-            self.config.get("TE04", {}).get("enabled", True)
-            and self.double_quote_re.search(cleaned_str)
-            and not self.exclude_message("TE04", message_id)
-        ):
-            # Ignore parameterized terms and other functions. Strip on a copy so
-            # this does not affect later checks (e.g. TE05) that reuse cleaned_str.
-            stripped_str = cleaned_str
-            for regex in self.ftl_syntax_re:
-                stripped_str = regex.sub("", stripped_str)
+        )
+        parser.close()
+        text = "".join(parser.extracted_text)
 
-            if self.double_quote_re.search(stripped_str):
-                self.add_error(
-                    node,
-                    message_id,
-                    "TE04",
-                    'Double-quoted strings should use Unicode \u201cfoo\u201d instead of "foo".',
-                )
-        if (
-            self.config.get("TE05", {}).get("enabled", True)
-            and self.ellipsis_re.search(cleaned_str)
-            and not self.exclude_message("TE05", message_id)
-        ):
-            self.add_error(
-                node,
-                message_id,
+        # To check for apostrophes, first remove pairs of straight quotes
+        # used as delimiters.
+        no_quotes_text = self.single_quote_re.sub("", text)
+        checks = [
+            (
+                "TE01",
+                self.apostrophe_re.search(no_quotes_text),
+                "Strings with apostrophes should use foo\u2019s instead of foo's.",
+            ),
+            (
+                "TE02",
+                self.incorrect_apostrophe_re.search(text),
+                "Strings with apostrophes should use foo\u2019s instead of foo\u2018s.",
+            ),
+            (
+                "TE03",
+                self.single_quote_re.search(text),
+                "Single-quoted strings should use Unicode \u2018foo\u2019 instead of 'foo'.",
+            ),
+            (
+                "TE04",
+                self.double_quote_re.search(text),
+                'Double-quoted strings should use Unicode \u201cfoo\u201d instead of "foo".',
+            ),
+            (
                 "TE05",
+                self.ellipsis_re.search(text),
                 "Strings with an ellipsis should use the Unicode \u2026 character"
                 " instead of three periods",
-            )
+            ),
+        ]
+        entry_id = self.entry_id()
+        for rule, found, message in checks:
+            if (
+                found
+                and self.config.get(rule, {}).get("enabled", True)
+                and not self.exclude_message(rule, entry_id, self.path)
+            ):
+                self.add_error(node, entry_id, rule, message)
+
+        self.generic_visit(node)
 
     def generic_visit(self, node):
         node_name = type(node).__name__
@@ -260,7 +366,7 @@ class Linter(visitor.Visitor):
             # Only debug print the root node.
             self.debug_print_json = False
 
-        super(Linter, self).generic_visit(node)
+        super().generic_visit(node)
 
     def visit_Attribute(self, node):
         # Log errors if attributes are not supported
@@ -268,7 +374,7 @@ class Linter(visitor.Visitor):
             self.add_error(node, None, "SY05", "Attributes are not supported.")
         else:
             # Only visit values for Attribute nodes, the identifier comes from dom.
-            super().generic_visit(node.value)
+            self.visit(node.value)
 
     def visit_Comment(self, node):
         # This node is a comment with: "#"
@@ -278,8 +384,63 @@ class Linter(visitor.Visitor):
 
     def visit_FunctionReference(self, node):
         # We don't recurse into function references, the identifiers there are
-        # allowed to be free form.
-        pass
+        # allowed to be free form. Only nested functions are visited, to check
+        # their options.
+        self.check_function_options(node)
+        for arg in node.arguments.positional:
+            if isinstance(arg, ast.FunctionReference):
+                self.visit(arg)
+
+    def check_function_options(self, node):
+        name = node.id.name
+        options = FUNCTION_OPTIONS.get(name)
+        if options is None:
+            return
+
+        entry_id = self.entry_id()
+        for arg in node.arguments.named:
+            option = arg.name.name
+            if option not in options:
+                if self.config.get("FN01", {}).get(
+                    "enabled", False
+                ) and not self.exclude_message("FN01", entry_id, self.path):
+                    self.add_error(
+                        arg,
+                        entry_id,
+                        "FN01",
+                        f'Unknown {name}() option "{option}". Supported options: '
+                        f"{', '.join(options)}.",
+                    )
+                continue
+
+            if not self.config.get("FN02", {}).get(
+                "enabled", False
+            ) or self.exclude_message("FN02", entry_id, self.path):
+                continue
+
+            expected = options[option]
+            value = arg.value
+            if expected is int:
+                valid = isinstance(value, ast.NumberLiteral) and value.value.isdigit()
+                description = "a whole number without quotes"
+            elif expected is str:
+                valid = isinstance(value, ast.StringLiteral)
+                description = "a quoted string"
+            else:
+                valid = isinstance(value, ast.StringLiteral) and value.value in expected
+                description = "one of " + ", ".join(f'"{v}"' for v in expected)
+            if not valid:
+                given = (
+                    f'"{value.value}"'
+                    if isinstance(value, ast.StringLiteral)
+                    else value.value
+                )
+                self.add_error(
+                    arg,
+                    entry_id,
+                    "FN02",
+                    f"{name}() option {option} expects {description}, but got {given}.",
+                )
 
     def visit_GroupComment(self, node):
         # This node is a comment with: "##"
@@ -296,9 +457,10 @@ class Linter(visitor.Visitor):
                 node,
                 None,
                 "GC04",
-                "Group comments (##) must be followed by at least one message. Make sure "
-                "that a single group comment with multiple paragraphs is not separated by "
-                "whitespace, as it will be interpreted as two different comments.",
+                "Group comments (##) must be followed by at least one message or term. "
+                "Make sure that a single group comment with multiple paragraphs is not "
+                "separated by whitespace, as it will be interpreted as two different "
+                "comments.",
             )
             return
 
@@ -384,6 +546,7 @@ class Linter(visitor.Visitor):
         # There must be at least one message or term between group comments.
         self.state["can_have_group_comment"] = True
         self.last_message_id = node.id.name
+        self.last_term_id = None
 
         # Check for duplicates
         if node.id.name in self.ids:
@@ -396,9 +559,29 @@ class Linter(visitor.Visitor):
         else:
             self.ids.append(node.id.name)
 
-        # Check typography
-        self.check_typography(node)
+        # Check brand names (typography is checked in visit_Pattern)
+        self.check_brands(node)
         super().generic_visit(node)
+
+        # Check for attributes not designed for localized content. Do this
+        # here, as visit_Attribute doesn't have access to the message's comment.
+        if self.config.get("VA01", {}).get(
+            "enabled", False
+        ) and not self.exclude_message("VA01", node.id.name, self.path):
+            comment = self.state["comment"] + self.state["group_comment"]
+            for attr in node.attributes:
+                if (
+                    attr.id.name.lower() not in self.known_attributes
+                    and f".{attr.id.name}" not in comment
+                ):
+                    self.add_error(
+                        attr,
+                        node.id.name,
+                        "VA01",
+                        "Use attributes designed for localized content directly."
+                        " If script-based processing is necessary, add a comment"
+                        f" explaining why. The linter didn't recognize: .{attr.id.name}",
+                    )
 
         if "VC" in self.config and not self.config["VC"]["disabled"]:
             # Check if variables are referenced in comments
@@ -511,7 +694,9 @@ class Linter(visitor.Visitor):
             # We only want to visit the variant values, the identifiers in selectors
             # and keys are allowed to be free form.
             for variant in node.variants:
-                super().generic_visit(variant.value)
+                self.visit(variant.value)
+        if isinstance(node.selector, ast.FunctionReference):
+            self.visit(node.selector)
 
         # Store the variable used for the SelectExpression, excluding functions
         # like PLATFORM()
@@ -526,12 +711,18 @@ class Linter(visitor.Visitor):
         # There must be at least one message or term between group comments.
         self.state["can_have_group_comment"] = True
         self.last_message_id = None
+        self.last_term_id = node.id.name
 
         # Log errors if terms are not supported
         if "SY01" in self.config and self.config["SY01"]["disabled"]:
             self.add_error(node, node.id.name, "SY01", "Terms are not supported.")
 
         super().generic_visit(node)
+
+        # Reset comment and variable references after reading the term, so
+        # they're not carried over to the following message.
+        self.state["comment"] = ""
+        self.state["variables"] = []
 
     def visit_TermReference(self, node):
         # Log errors if term references are not supported
@@ -616,6 +807,7 @@ def get_offsets_and_lines(contents):
     for m in re.finditer(r"\n", contents):
         result.append((m.start(), line))
         line += 1
+    result.append((len(contents), line))
     return result
 
 
@@ -647,6 +839,55 @@ def get_newlines_count_before(span, contents):
     return count
 
 
+def get_term_brand_names(pattern):
+    """Return the brand names defined in a term's pattern.
+
+    The pattern must be plain text, or a single select expression with
+    plain-text variants. For any other structure, including references to
+    other terms or nested select expressions, an empty list is returned.
+    """
+
+    def get_plain_text(pattern):
+        elements = pattern.elements
+        if len(elements) == 1 and isinstance(elements[0], ast.TextElement):
+            return elements[0].value
+        return None
+
+    text = get_plain_text(pattern)
+    if text is not None:
+        return [text]
+
+    elements = pattern.elements
+    if not (
+        len(elements) == 1
+        and isinstance(elements[0], ast.Placeable)
+        and isinstance(elements[0].expression, ast.SelectExpression)
+    ):
+        return []
+
+    variants = [get_plain_text(v.value) for v in elements[0].expression.variants]
+    if None in variants:
+        return []
+    return variants
+
+
+def get_brand_names(brand_files):
+    """Return the brand names defined as terms in a list of FTL files."""
+
+    brands = set()
+    for brand_file in brand_files:
+        if not os.path.exists(brand_file):
+            print(f"Brand file not found: {brand_file}")
+            continue
+        with open(brand_file, encoding="utf-8") as f:
+            resource = parse(f.read())
+        for entry in resource.body:
+            if isinstance(entry, ast.Term):
+                brands.update(get_term_brand_names(entry.value))
+
+    return brands
+
+
 def lint(file_paths, config_path):
     # Get list of FTL files
     files = {}
@@ -674,6 +915,13 @@ def lint(file_paths, config_path):
     else:
         config = {}
 
+    # Get brand names from terms defined in brand files
+    co01 = config.get("CO01") or {}
+    if co01.get("enabled") and co01.get("brand_files"):
+        brand_names = get_brand_names(co01["brand_files"])
+    else:
+        brand_names = set()
+
     results = []
     for root_folder, paths in files.items():
         for path in paths:
@@ -693,7 +941,12 @@ def lint(file_paths, config_path):
                 f.seek(0)
                 contents = f.read()
                 linter = Linter(
-                    path, root_folder, config, contents, get_offsets_and_lines(contents)
+                    path,
+                    root_folder,
+                    config,
+                    contents,
+                    get_offsets_and_lines(contents),
+                    brand_names,
                 )
                 linter.visit(parse(contents))
                 results.extend(linter.results)
