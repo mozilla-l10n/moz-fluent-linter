@@ -19,10 +19,17 @@
 #
 # CO01: check for hard-coded brand names
 #
+# Brands can be listed directly in `brands` (plain text, or regular expressions
+# if they include special characters), or extracted from the terms defined in
+# FTL files listed in `brand_files` (paths relative to the current working
+# directory). For terms, the value must be plain text, or a select expression
+# with plain-text variants (all variants are used, e.g. singular and plural).
+#
 # Example:
 # CO01:
 #    enabled: false
 #    brands: []
+#    brand_files: []
 #    exclusions:
 #        messages: []
 #        files: []
@@ -37,7 +44,7 @@
 #        messages: []
 #        files: []
 
-# Typography checks
+# Typography checks (default: enabled)
 #
 # TE01: single quote instead of apostrophe for genitive (foo's)
 # TE02: wrong apostrophe for genitive (foo‘s)
@@ -45,11 +52,47 @@
 # TE04: single double quotes ("foo")
 # TE05: 3 dots for ellipsis ("...")
 #
-# Only accepts exceptions per string, not file
+# Checks run on each pattern (value, attributes, variants) of messages and
+# terms. Placeables are ignored, so quotes around them are detected (e.g.
+# "{ $file }"), as well as quotes split across HTML tags. Terms can be excluded
+# using their ID, including the leading dash (e.g. -brand-name).
+#
 # Example:
 # TE01:
+#     enabled: true
 #     exclusions:
 #         messages: []
+#         files: []
+
+# Function checks (default: disabled)
+#
+# FN01: unknown options in NUMBER() and DATETIME() functions
+# FN02: invalid values for options in NUMBER() and DATETIME() functions
+#
+# Supported options and values are the ones supported by Gecko (Firefox),
+# which silently ignores unknown options and invalid values.
+#
+# Example:
+# FN01:
+#     enabled: true
+#     exclusions:
+#         messages: []
+#         files: []
+
+# Attribute checks (default: disabled)
+#
+# VA01: attributes not designed for localized content. Unknown attributes are
+#       accepted if referenced in the message or group comment (e.g.
+#       ".extralabel is used by…"). Additional attributes can be accepted
+#       through `attributes`.
+#
+# Example:
+# VA01:
+#     enabled: true
+#     attributes: []
+#     exclusions:
+#         messages: []
+#         files: []
 
 # Syntax checks
 #

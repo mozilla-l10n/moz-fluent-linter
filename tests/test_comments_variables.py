@@ -151,3 +151,43 @@ message-selection-function =
         }
         results = self.checkContent(config, content)
         self.assertEqual(len(results), 0)
+
+    def testVC07(self):
+        # Comments and variables in terms must not be carried over to the
+        # following message.
+        content = """
+## Terms are not checked for variables, no need for comments.
+
+-term-without-comment1 = { $term1 }
+-term-without-comment2 = {
+    $select2 ->
+        [t] Foo { $term2 }
+       *[s] Bar
+}
+
+# Variables:
+# $message1 (String) - Just text
+message-with-comment = This string has a { $message1 }
+
+# This comment is not necessary, just making sure it doesn't get carried over
+# to the following message which uses the same variable.
+#
+# Variables:
+# $term-message (string) - Text
+-term-with-variable = { $term-message }
+message-without-comment = This string has a { $term-message }
+"""
+        config = {
+            "VC": {
+                "disabled": False,
+            },
+            "GC": {
+                "disabled": True,
+            },
+        }
+        results = self.checkContent(config, content)
+        self.assertEqual(len(results), 1)
+        self.assertTrue("VC01" in results[0])
+        self.assertTrue("message-without-comment" in results[0])
+        self.assertTrue("$term-message" in results[0])
+        self.assertTrue("$term1" not in results[0])
