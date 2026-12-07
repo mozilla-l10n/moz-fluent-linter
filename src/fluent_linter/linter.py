@@ -48,7 +48,7 @@ FUNCTION_OPTIONS = {
     "DATETIME": {
         "dateStyle": DATETIME_STYLE,
         "timeStyle": DATETIME_STYLE,
-        "hourCycle": ("h11", "h12", "h23", "h24"),
+        "hourCycle": ("h11", "h12", "h23"),
         "weekday": DATETIME_TEXT,
         "era": DATETIME_TEXT,
         "year": DATETIME_NUMERIC,
